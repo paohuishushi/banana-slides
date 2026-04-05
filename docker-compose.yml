@@ -24,6 +24,8 @@ services:
       - ./backend/instance:/app/backend/instance
       # 持久化上传的文件
       - ./uploads:/app/uploads
+      # OpenClaw config (雷火大模型凭证)
+      - /home/mubai/.openclaw:/root/.openclaw:ro
       # Mount GCP service-account key (Vertex AI only — uncomment if needed)
       # - ./gcp-service-account.json:/app/gcp-sa-key.json:ro
     restart: unless-stopped
