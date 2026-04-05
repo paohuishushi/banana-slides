@@ -45,8 +45,13 @@ class Config:
     GOOGLE_API_KEY = os.getenv('GOOGLE_API_KEY', '')
     GOOGLE_API_BASE = os.getenv('GOOGLE_API_BASE', '')
     
-    # Provider format: gemini | openai | vertex | lazyllm
+    # Provider format: gemini | openai | vertex | lazyllm | openclaw
     AI_PROVIDER_FORMAT = os.getenv('AI_PROVIDER_FORMAT', 'gemini')
+
+    # OpenClaw provider config (used when AI_PROVIDER_FORMAT=openclaw or per-model *_MODEL_SOURCE=openclaw)
+    OPENCLAW_CONFIG_PATH = os.getenv('OPENCLAW_CONFIG_PATH', os.path.expanduser('~/.openclaw/openclaw.json'))
+    OPENCLAW_PROVIDER_ID = os.getenv('OPENCLAW_PROVIDER_ID', 'custom-ai-leihuo-netease-com')
+    OPENCLAW_AUTH_MODE = os.getenv('OPENCLAW_AUTH_MODE', 'bearer')
 
     # Google Cloud Vertex AI (requires AI_PROVIDER_FORMAT=vertex)
     VERTEX_PROJECT_ID = os.getenv('VERTEX_PROJECT_ID', '')
@@ -88,8 +93,7 @@ class Config:
     
     # AI 模型配置
     TEXT_MODEL = os.getenv('TEXT_MODEL', 'gemini-3-flash-preview')
-    IMAGE_MODEL = os.getenv('IMAGE_MODEL', 'gemini-3-pro-image-preview')
-
+    IMAGE_MODEL = os.getenv('IMAGE_MODEL', 'wan2.7-image-pro')
     # MinerU 文件解析服务配置
     MINERU_TOKEN = os.getenv('MINERU_TOKEN', '')
     MINERU_API_BASE = os.getenv('MINERU_API_BASE', 'https://mineru.net')

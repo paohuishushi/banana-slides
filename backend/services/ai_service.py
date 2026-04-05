@@ -31,6 +31,7 @@ from .prompts import (
     get_description_to_outline_prompt_markdown,
 )
 from .ai_providers import get_text_provider, get_image_provider, get_caption_provider, TextProvider, ImageProvider
+from .image_generation_reporting import snapshot_image_generation_report
 from config import get_config
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,7 @@ class AIService:
         self.text_provider = text_provider or get_text_provider(model=self.text_model)
         self.image_provider = image_provider or get_image_provider(model=self.image_model)
         self.caption_provider = caption_provider or get_caption_provider(model=self.caption_model)
+        self.last_image_generation_report = None
     
     def _get_text_thinking_budget(self) -> int:
         """
@@ -866,7 +868,7 @@ class AIService:
             
             # 使用 image_provider 生成图片
             # 根据 enable_image_reasoning 配置控制图像生成的思考模式
-            return self.image_provider.generate_image(
+            image = self.image_provider.generate_image(
                 prompt=prompt,
                 ref_images=ref_images if ref_images else None,
                 aspect_ratio=aspect_ratio,
@@ -874,6 +876,8 @@ class AIService:
                 enable_thinking=self.enable_image_reasoning,
                 thinking_budget=self._get_image_thinking_budget()
             )
+            self.last_image_generation_report = snapshot_image_generation_report()
+            return image
             
         except Exception as e:
             error_detail = f"Error generating image: {type(e).__name__}: {str(e)}"

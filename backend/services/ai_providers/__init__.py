@@ -15,19 +15,20 @@ Supported provider formats:
     anthropic — Anthropic (Claude) API
     vertex    — Google Cloud Vertex AI (service-account auth)
     lazyllm   — LazyLLM multi-vendor framework
+    openclaw  — Read provider credentials from ~/.openclaw/openclaw.json
 """
 import os
 import logging
 from typing import Any, Dict, Optional
 
 from .text import TextProvider, GenAITextProvider, OpenAITextProvider, AnthropicTextProvider, LazyLLMTextProvider
-from .image import ImageProvider, GenAIImageProvider, OpenAIImageProvider, AnthropicImageProvider, LazyLLMImageProvider
+from .image import ImageProvider, GenAIImageProvider, OpenAIImageProvider, AnthropicImageProvider, LazyLLMImageProvider, OpenClawImageProvider
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     'TextProvider', 'GenAITextProvider', 'OpenAITextProvider', 'AnthropicTextProvider', 'LazyLLMTextProvider',
-    'ImageProvider', 'GenAIImageProvider', 'OpenAIImageProvider', 'AnthropicImageProvider', 'LazyLLMImageProvider',
+    'ImageProvider', 'GenAIImageProvider', 'OpenAIImageProvider', 'AnthropicImageProvider', 'LazyLLMImageProvider', 'OpenClawImageProvider',
     'get_text_provider', 'get_image_provider', 'get_provider_format',
     'get_caption_provider', 'get_image_caption_provider_config', 'LAZYLLM_VENDORS',
 ]
@@ -46,7 +47,7 @@ def get_provider_format() -> str:
         3. Default: 'gemini'
 
     Returns:
-        "gemini", "openai", "vertex", "lazyllm", or a lazyllm vendor name
+        "gemini", "openai", "vertex", "lazyllm", "openclaw", or a lazyllm vendor name
         (e.g., "doubao", "qwen", "deepseek")
     """
     # Try to get from Flask app config first (database settings)
@@ -127,6 +128,15 @@ def _build_provider_config() -> Dict[str, Any]:
                 "is required when AI_PROVIDER_FORMAT=anthropic."
             )
         logger.info("Provider config — format: anthropic, api_base: %s", cfg['api_base'])
+
+    elif fmt == 'openclaw':
+        cfg['config_path'] = _resolve_setting('OPENCLAW_CONFIG_PATH', '~/.openclaw/openclaw.json')
+        cfg['provider_id'] = _resolve_setting('OPENCLAW_PROVIDER_ID', 'custom-ai-leihuo-netease-com')
+        cfg['auth_mode'] = _resolve_setting('OPENCLAW_AUTH_MODE', 'bearer')
+        logger.info(
+            "Provider config — format: openclaw, config_path: %s, provider_id: %s",
+            cfg['config_path'], cfg['provider_id']
+        )
 
     elif fmt == 'vertex':
         cfg['project_id'] = _resolve_setting('VERTEX_PROJECT_ID')
@@ -230,6 +240,21 @@ def _get_model_type_provider_config(model_type: str) -> Dict[str, Any]:
         logger.info("Per-model config — %s: anthropic, api_base: %s", model_type, api_base)
         return {'format': 'anthropic', 'api_key': api_key, 'api_base': api_base}
 
+    elif source_lower == 'openclaw':
+        config_path = _resolve_setting(f'{prefix}_CONFIG_PATH') or _resolve_setting('OPENCLAW_CONFIG_PATH', '~/.openclaw/openclaw.json')
+        provider_id = _resolve_setting(f'{prefix}_PROVIDER_ID') or _resolve_setting('OPENCLAW_PROVIDER_ID', 'custom-ai-leihuo-netease-com')
+        auth_mode = _resolve_setting(f'{prefix}_AUTH_MODE') or _resolve_setting('OPENCLAW_AUTH_MODE', 'bearer')
+        logger.info(
+            "Per-model config — %s: openclaw, config_path: %s, provider_id: %s",
+            model_type, config_path, provider_id
+        )
+        return {
+            'format': 'openclaw',
+            'config_path': config_path,
+            'provider_id': provider_id,
+            'auth_mode': auth_mode,
+        }
+
     else:
         # Assume it's a LazyLLM vendor name
         logger.info("Per-model config — %s: lazyllm, source: %s", model_type, source_lower)
@@ -262,6 +287,13 @@ def get_caption_provider(model: str = "gemini-3-flash-preview") -> TextProvider:
         source = config.get('source') or config.get('text_source', 'doubao')
         logger.info("Caption provider: LazyLLM, model=%s, source=%s", model, source)
         return LazyLLMTextProvider(source=source, model=model)
+    elif fmt == 'openclaw':
+        logger.info("Caption provider: OpenClaw(OpenAI-compatible), model=%s, provider_id=%s", model, config['provider_id'])
+        from .openclaw_config import load_openclaw_provider_config
+        api_base, api_key = load_openclaw_provider_config(config['config_path'], config['provider_id'])
+        if not api_key:
+            raise ValueError(f"Provider '{config['provider_id']}' in OpenClaw config is missing apiKey")
+        return OpenAITextProvider(api_key=api_key, api_base=api_base, model=model)
     else:
         logger.info("Caption provider: Gemini, model=%s", model)
         return GenAITextProvider(api_key=config['api_key'], api_base=config['api_base'], model=model)
@@ -288,6 +320,13 @@ def get_text_provider(model: str = "gemini-3-flash-preview") -> TextProvider:
         source = config.get('source') or config.get('text_source', 'deepseek')
         logger.info("Text provider: LazyLLM, model=%s, source=%s", model, source)
         return LazyLLMTextProvider(source=source, model=model)
+    elif fmt == 'openclaw':
+        logger.info("Text provider: OpenClaw(OpenAI-compatible), model=%s, provider_id=%s", model, config['provider_id'])
+        from .openclaw_config import load_openclaw_provider_config
+        api_base, api_key = load_openclaw_provider_config(config['config_path'], config['provider_id'])
+        if not api_key:
+            raise ValueError(f"Provider '{config['provider_id']}' in OpenClaw config is missing apiKey")
+        return OpenAITextProvider(api_key=api_key, api_base=api_base, model=model)
     else:
         # gemini (default)
         logger.info("Text provider: Gemini, model=%s", model)
@@ -324,6 +363,14 @@ def get_image_provider(model: str = "gemini-3-pro-image-preview") -> ImageProvid
         source = config.get('source') or config.get('image_source', 'doubao')
         logger.info("Image provider: LazyLLM, model=%s, source=%s", model, source)
         return LazyLLMImageProvider(source=source, model=model)
+    elif fmt == 'openclaw':
+        logger.info("Image provider: OpenClaw, model=%s, provider_id=%s", model, config['provider_id'])
+        return OpenClawImageProvider(
+            model=model,
+            config_path=config['config_path'],
+            provider_id=config['provider_id'],
+            auth_mode=config['auth_mode'],
+        )
     else:
         # gemini (default)
         logger.info("Image provider: Gemini, model=%s", model)

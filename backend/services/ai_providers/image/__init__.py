@@ -5,6 +5,7 @@ from .openai_provider import OpenAIImageProvider
 from .anthropic_provider import AnthropicImageProvider
 from .baidu_inpainting_provider import BaiduInpaintingProvider, create_baidu_inpainting_provider
 from .lazyllm_provider import LazyLLMImageProvider
+from .openclaw_provider import OpenClawImageProvider
 
 __all__ = [
     'ImageProvider',
@@ -14,4 +15,5 @@ __all__ = [
     'BaiduInpaintingProvider',
     'create_baidu_inpainting_provider',
     'LazyLLMImageProvider',
+    'OpenClawImageProvider',
 ]

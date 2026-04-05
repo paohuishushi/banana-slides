@@ -5,6 +5,7 @@ No need for Celery or Redis, uses in-memory task tracking
 import logging
 import os
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, List, Dict, Any, Optional
 from datetime import datetime
@@ -40,8 +41,41 @@ def _append_extra_fields(desc_text: str, desc_content: dict) -> str:
     return ''.join(parts)
 from pathlib import Path
 from services.pdf_service import split_pdf_to_pages
+from services.image_generation_reporting import has_degradation_or_failure, summarize_report
 
 logger = logging.getLogger(__name__)
+
+
+def _build_image_generation_summary(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    fallback_records = [r for r in records if r.get('fallback_used')]
+    failed_records = [r for r in records if not r.get('success', False)]
+    final_models = Counter(r.get('final_model') for r in fallback_records if r.get('final_model'))
+    summary_lines: List[str] = []
+
+    if fallback_records:
+        if final_models:
+            model_summary = '，'.join(f"{model}×{count}" for model, count in final_models.items())
+            summary_lines.append(f"图片生成发生降级 {len(fallback_records)} 次（成功落到：{model_summary}）")
+        else:
+            summary_lines.append(f"图片生成发生降级 {len(fallback_records)} 次")
+
+    if failed_records:
+        summary_lines.append(f"图片生成最终失败 {len(failed_records)} 次")
+
+    details: List[str] = []
+    for record in records:
+        text = summarize_report(record)
+        if text:
+            page_label = record.get('page_label') or record.get('page_id') or 'unknown'
+            details.append(f"{page_label}: {text}")
+
+    return {
+        'fallback_count': len(fallback_records),
+        'failure_count': len(failed_records),
+        'final_models': dict(final_models),
+        'summary_lines': summary_lines,
+        'details': details,
+    }
 
 
 class TaskManager:
@@ -373,6 +407,7 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
             completed = 0
             failed = 0
             resolution_mismatched = 0  # Count of resolution mismatches
+            image_generation_reports = []
             
             def generate_single_image(page_id, page_data, page_index):
                 """
@@ -451,6 +486,8 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                         )
                         logger.info(f"✅ Image generated successfully for page {page_index}")
                         
+                        generation_report = getattr(ai_service, 'last_image_generation_report', None)
+                        
                         if not image:
                             raise ValueError("Failed to generate image")
                         
@@ -465,13 +502,14 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                             image, project_id, page_id, file_service, page_obj=page_obj
                         )
                         
-                        return (page_id, image_path, None, not is_match)
+                        return (page_id, image_path, None, not is_match, generation_report)
                         
                     except Exception as e:
                         import traceback
                         error_detail = traceback.format_exc()
                         logger.error(f"Failed to generate image for page {page_id}: {error_detail}")
-                        return (page_id, None, str(e), None)
+                        generation_report = getattr(ai_service, 'last_image_generation_report', None)
+                        return (page_id, None, str(e), None, generation_report)
             
             # Use ThreadPoolExecutor for parallel generation
             # 关键：提前提取 page.id，不要传递 ORM 对象到子线程
@@ -486,7 +524,12 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                 
                 # Process results as they complete
                 for future in as_completed(futures):
-                    page_id, image_path, error, is_mismatched = future.result()
+                    page_id, image_path, error, is_mismatched, generation_report = future.result()
+                    
+                    if generation_report and has_degradation_or_failure(generation_report):
+                        generation_report['page_id'] = page_id
+                        generation_report['page_label'] = f"page:{page_id}"
+                        image_generation_reports.append(generation_report)
                     
                     if is_mismatched:
                         resolution_mismatched += 1
@@ -515,6 +558,13 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                         # 第一次检测到不匹配时设置警告
                         if resolution_mismatched > 0 and 'warning_message' not in progress:
                             progress['warning_message'] = "图片返回分辨率与设置不符，建议使用gemini格式以避免此问题"
+                        image_summary = _build_image_generation_summary(image_generation_reports)
+                        if image_summary['summary_lines']:
+                            progress['image_generation_summary'] = image_summary
+                            progress['warning_messages'] = progress.get('warning_messages', [])
+                            for line in image_summary['summary_lines']:
+                                if line not in progress['warning_messages']:
+                                    progress['warning_messages'].append(line)
                         task.set_progress(progress)
                         db.session.commit()
                         logger.info(f"Image Progress: {completed}/{len(pages)} pages completed")
@@ -526,6 +576,15 @@ def generate_images_task(task_id: str, project_id: str, ai_service, file_service
                 task.completed_at = datetime.utcnow()
                 if resolution_mismatched > 0:
                     logger.warning(f"Task {task_id} has {resolution_mismatched} resolution mismatches")
+                final_progress = task.get_progress()
+                image_summary = _build_image_generation_summary(image_generation_reports)
+                if image_summary['summary_lines']:
+                    final_progress['image_generation_summary'] = image_summary
+                    final_progress['warning_messages'] = final_progress.get('warning_messages', [])
+                    for line in image_summary['summary_lines']:
+                        if line not in final_progress['warning_messages']:
+                            final_progress['warning_messages'].append(line)
+                    task.set_progress(final_progress)
                 db.session.commit()
                 logger.info(f"Task {task_id} COMPLETED - {completed} images generated, {failed} failed")
             
@@ -631,6 +690,7 @@ def generate_single_page_image_task(task_id: str, project_id: str, page_id: str,
             
             # Generate image
             logger.info(f"🎨 Generating image for page {page_id}...")
+            generation_report = getattr(ai_service, 'last_image_generation_report', None)
             image = ai_service.generate_image(
                 prompt, ref_image_path, aspect_ratio, resolution,
                 additional_ref_images=additional_ref_images if additional_ref_images else None
@@ -647,11 +707,16 @@ def generate_single_page_image_task(task_id: str, project_id: str, page_id: str,
             # Mark task as completed
             task.status = 'COMPLETED'
             task.completed_at = datetime.utcnow()
-            task.set_progress({
+            progress_payload = {
                 "total": 1,
                 "completed": 1,
                 "failed": 0
-            })
+            }
+            if generation_report and has_degradation_or_failure(generation_report):
+                generation_report['page_id'] = page_id
+                generation_report['page_label'] = f"page:{page_id}"
+                progress_payload['image_generation_summary'] = _build_image_generation_summary([generation_report])
+            task.set_progress(progress_payload)
             db.session.commit()
             
             logger.info(f"✅ Task {task_id} COMPLETED - Page {page_id} image generated")
@@ -813,6 +878,7 @@ def generate_material_image_task(task_id: str, project_id: str, prompt: str,
             
             # Generate image (复用核心逻辑)
             logger.info(f"🎨 Generating material image with prompt: {prompt[:100]}...")
+            generation_report = getattr(ai_service, 'last_image_generation_report', None)
             image = ai_service.generate_image(
                 prompt=prompt,
                 ref_image_path=ref_image_path,
@@ -847,13 +913,17 @@ def generate_material_image_task(task_id: str, project_id: str, prompt: str,
             # Mark task as completed
             task.status = 'COMPLETED'
             task.completed_at = datetime.utcnow()
-            task.set_progress({
+            progress_payload = {
                 "total": 1,
                 "completed": 1,
                 "failed": 0,
                 "material_id": material.id,
                 "image_url": image_url
-            })
+            }
+            if generation_report and has_degradation_or_failure(generation_report):
+                generation_report['page_label'] = f"material:{material.id}"
+                progress_payload['image_generation_summary'] = _build_image_generation_summary([generation_report])
+            task.set_progress(progress_payload)
             db.session.commit()
             
             logger.info(f"✅ Task {task_id} COMPLETED - Material {material.id} generated")
@@ -1316,6 +1386,19 @@ def export_editable_pptx_with_recursive_analysis_task(
                 warning_messages = export_warnings.to_summary()
                 progress_messages.extend(warning_messages)
                 logger.warning(f"导出有 {len(warning_messages)} 条警告")
+            
+            image_generation_reports = []
+            for page in pages:
+                task_records = Task.query.filter_by(project_id=project_id, task_type='GENERATE_IMAGES').all()
+                for image_task in task_records:
+                    progress_data = image_task.get_progress()
+                    image_summary = progress_data.get('image_generation_summary') if isinstance(progress_data, dict) else None
+                    if image_summary:
+                        for detail in image_summary.get('details', []):
+                            image_generation_reports.append(detail)
+            if image_generation_reports:
+                warning_messages.append(f"⚠️ 生图异常汇总 {len(image_generation_reports)} 条")
+                progress_messages.extend(image_generation_reports[:20])
             
             task = Task.query.get(task_id)
             if task:
